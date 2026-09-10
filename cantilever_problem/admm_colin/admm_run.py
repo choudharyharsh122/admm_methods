@@ -93,7 +93,8 @@ def save_data(
     track_oc_convergence,
     oc_track_per_admm_iter,
 ):
-    with h5py.File(h5_path, "a") as h5f:  # 'a' = append mode
+    mode = "a" if backend == "mergesplit" else "w"
+    with h5py.File(h5_path, mode) as h5f:  # 'a' = append mode
         seed_group = h5f.create_group(f"seed_{seed_idx}")
 
         # --- Metadata ---
@@ -306,7 +307,8 @@ def run_trial(dim: int, idx: int, params) -> None:
         b_list.append(b_k)
         a_disc_list.append(a_k.copy())
         lam_list.append(lam_k)
-        infeas_list.append(np.linalg.norm(a_k - b_k)**2)
+        # Mesh-independent primal ADMM residual (RMS disagreement per element).
+        infeas_list.append(np.linalg.norm(a_k - b_k) / np.sqrt(len(a_k)))
         #grad_list.append(0.4*np.ones(len(b_k)))
         u_list.append(np.zeros(2 * (mesh_dim_x + 1) * (mesh_dim_y + 1)))
         sub1_obj_k, compliance_k, pen_k, _ = sub1.compute_objective(a_k, a_k, lam_k, rho_k)
@@ -365,7 +367,9 @@ def run_trial(dim: int, idx: int, params) -> None:
                 # gradient is the value \nabla_b L_{\rho} (with respect to continuous variable)
                 
                 u_list.append(u_disc_k1.copy())
-                infeas_list.append(np.linalg.norm(b_k1 - a_k1)**2)
+                infeas_list.append(
+                    np.linalg.norm(b_k1 - a_k1) / np.sqrt(len(a_k1))
+                )
                 rho_track_list.append(rho_k)
                     
                 
@@ -438,8 +442,8 @@ def run_trial(dim: int, idx: int, params) -> None:
 
                 
                 k += 1
-                infeas_k = (np.linalg.norm(a_k - b_k) ** 2)
-                print(f"> Infeasibility: {infeas_k:.6e}", flush=True)
+                infeas_k = np.linalg.norm(a_k - b_k) / np.sqrt(len(a_k))
+                print(f"> Normalized primal residual: {infeas_k:.6e}", flush=True)
                 
         # --- Save
         if penalty_update_method == "none":

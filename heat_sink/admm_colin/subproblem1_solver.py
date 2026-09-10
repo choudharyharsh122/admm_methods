@@ -103,8 +103,8 @@ class Subproblem1Solver:
         volfrac: float,
         material: MaterialInterpolation,
         move: float = 0.2,
-        tol: float = 1e-1,
-        maxiter: int = 20,
+        tol: float = 1e-2,
+        maxiter: int = 50,
     ) -> None:
         """Initialize the solver with mesh, BCs, material, and load data."""
         self.mesh = mesh
