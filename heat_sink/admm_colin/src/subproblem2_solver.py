@@ -1,4 +1,7 @@
-from graph_tv import chambolle_pock_graph_tv
+if __package__:
+    from .graph_tv import chambolle_pock_graph_tv
+else:
+    from graph_tv import chambolle_pock_graph_tv
 import networkx as nx
 import numpy as np
 #from fenics import *
@@ -218,7 +221,7 @@ class Subproblem2Solver:
 
         Parameters
         ----------
-        backend : {'mergesplit','gurobi', 'chambolle-pock','osqp','scipy','cplex'}
+        backend : {'mergesplit','gurobi'}
             Which implementation to use.
         return_raw : bool
             If True and backend='mergesplit', also return the raw updown object.
@@ -341,6 +344,10 @@ class Subproblem2Solver:
             return x, m.Status
         else:
             return None, m.Status
+
+    import math
+
+
 
     def _run_osqp(self, a, b, lam, rho, V_max, seed=None):
         """

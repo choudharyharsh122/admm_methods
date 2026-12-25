@@ -1,67 +1,26 @@
-"""Adaptive ADMM alpha sweep using perimeter-guided sample allocation.
+"""Adaptive alpha sweep for the smooth relax-and-round Fenics model.
 
-This script mirrors the adaptive OC sampling idea, but for ADMM over alpha.
-Because perimeter is inversely related to alpha here, the split uses:
-  left_count  ~ (p_end - p1)
-  right_count ~ (p1 - p_start)
-for a sample with observed perimeter p1.
+This script mirrors the adaptive perimeter-guided sampling strategy used for
+ADMM and OC sweeps, but targets the Fenics relax-and-round solver.
 
-The script reuses admm_run.py entry points and reads perimeter/compliance
-from generated HDF5 run files.
+At each step it evaluates one alpha, reads the resulting discrete TV
+(perimeter-like metric) and compliance from the generated HDF5 output, and
+uses that perimeter to decide how to split the remaining sample budget between
+left and right alpha subintervals.
 """
 
 from __future__ import annotations
 
 import argparse
 import copy
+import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import h5py
 import numpy as np
-
-from admm_run import CONFIG_FILE, load_config, run_trial
-
-
-def _safe_last(ds: h5py.Dataset) -> float:
-    arr = np.asarray(ds[()], dtype=float).reshape(-1)
-    if arr.size == 0:
-        raise ValueError(f"Dataset {ds.name} is empty")
-    return float(arr[-1])
-
-
-def _seed_groups(h5f: h5py.File) -> List[str]:
-    names = [k for k in h5f.keys() if k.startswith("seed_")]
-    if not names:
-        raise ValueError("No seed_* groups found in run file")
-    return names
-
-
-def _median_seed_name(h5f: h5py.File) -> str:
-    names = _seed_groups(h5f)
-    objs = np.asarray([_safe_last(h5f[n]["objective_list"]) for n in names], dtype=float)
-    order = np.argsort(objs)
-    return names[int(order[len(order) // 2])]
-
-
-def _infer_base_dir(params: argparse.Namespace) -> str:
-    penalty_update_method = str(params.PENALTY_UPDATE_METHOD).strip().lower()
-    backend = str(params.BACKEND).strip().lower()
-
-    if penalty_update_method == "none":
-        base_dir = f"run_data_admm_{backend}"
-    else:
-        base_dir = f"run_data_admm_{penalty_update_method}_{backend}"
-
-    if bool(params.USE_MIP):
-        base_dir += "_mip"
-    return base_dir
-
-
-def _alpha_folder_name(alpha: float, round_digits: int) -> str:
-    # Match admm_run behavior (str(float)) while controlling excessive float noise.
-    return str(float(np.round(alpha, round_digits)))
 
 
 @dataclass
@@ -75,32 +34,33 @@ class SampleResult:
 class AdaptiveAlphaSampler:
     def __init__(self, args: argparse.Namespace):
         self.args = args
-
-        cfg = load_config(args.config)
-        self.base_params = argparse.Namespace(**cfg)
-        self.mesh_size = int(args.mesh_size if args.mesh_size is not None else self.base_params.MESH_SIZE)
-
-        self.base_dir = Path(_infer_base_dir(self.base_params))
+        self.model_script = Path(__file__).resolve().with_name("fenics_model.py")
+        output_root = Path(args.output_root)
+        if not output_root.is_absolute():
+            output_root = self.model_script.parent.parent / output_root
+        self.output_root = output_root.resolve()
         self.cache: Dict[float, SampleResult] = {}
         self.samples: List[SampleResult] = []
         self.run_idx = 0
 
+    def _alpha_folder_name(self, alpha: float) -> str:
+        return str(float(np.round(alpha, self.args.alpha_round_digits)))
+
     def _run_file_path(self, alpha: float) -> Path:
-        alpha_dir = _alpha_folder_name(alpha, self.args.alpha_round_digits)
-        return self.base_dir / alpha_dir / f"{self.mesh_size}.h5"
+        alpha_dir = self._alpha_folder_name(alpha)
+        return self.output_root / alpha_dir / f"{self.args.mesh_size}.h5"
 
     def _read_metrics(self, h5_path: Path) -> Tuple[float, float]:
         with h5py.File(h5_path, "r") as h5f:
-            med = _median_seed_name(h5f)
-            grp = h5f[med]
-
-            if "tv_disc_list" not in grp or "compliance_disc_list" not in grp:
+            if "summary" not in h5f:
+                raise KeyError(f"Missing summary group in {h5_path}")
+            summary = h5f["summary"]
+            if "disc_TV" not in summary or "disc_compliance" not in summary:
                 raise KeyError(
-                    f"Expected datasets tv_disc_list/compliance_disc_list in {med} of {h5_path}"
+                    f"Expected datasets disc_TV/disc_compliance in {h5_path}"
                 )
-
-            perimeter = _safe_last(grp["tv_disc_list"])
-            compliance = _safe_last(grp["compliance_disc_list"])
+            perimeter = float(np.asarray(summary["disc_TV"][()], dtype=float).reshape(-1)[-1])
+            compliance = float(np.asarray(summary["disc_compliance"][()], dtype=float).reshape(-1)[-1])
             return perimeter, compliance
 
     def _evaluate_alpha(self, alpha_raw: float) -> SampleResult:
@@ -121,12 +81,21 @@ class AdaptiveAlphaSampler:
             if h5_path.exists() and not self.args.reuse_existing:
                 h5_path.unlink()
 
-            run_args = copy.deepcopy(self.base_params)
-            run_args.ALPHA = alpha
-            run_args.MESH_SIZE = self.mesh_size
-
-            print(f"\n=== Running alpha={alpha:.10g} (mesh={self.mesh_size}) ===", flush=True)
-            run_trial(dim=self.mesh_size, idx=self.run_idx, params=run_args)
+            print(f"\n=== Running alpha={alpha:.10g} (mesh={self.args.mesh_size}) ===", flush=True)
+            command = [
+                sys.executable,
+                str(self.model_script),
+                "--output-root", str(self.output_root),
+                "--alpha",
+                str(alpha),
+                "--mesh-list",
+                str(self.args.mesh_size),
+                "--source_strength",
+                str(self.args.source_strength),
+                "--vol_frac",
+                str(self.args.vol_frac),
+            ]
+            subprocess.run(command, check=True, cwd=str(self.model_script.parent.parent))
             self.run_idx += 1
 
             if not h5_path.exists():
@@ -152,9 +121,6 @@ class AdaptiveAlphaSampler:
 
         p_clamped = min(max(p1, ps), pe)
 
-        # Inverse relation alpha -> perimeter:
-        # left(alpha_lo..alpha_mid) gets weight (pe - p1)
-        # right(alpha_mid..alpha_hi) gets weight (p1 - ps)
         left_frac = (pe - p_clamped) / span
         right_frac = (p_clamped - ps) / span
 
@@ -162,7 +128,6 @@ class AdaptiveAlphaSampler:
         left_n = max(0, min(left_n, n_remaining))
         right_n = n_remaining - left_n
 
-        # Keep fractions explicit for potential debugging consistency checks.
         _ = right_frac
         return left_n, right_n
 
@@ -213,7 +178,7 @@ class AdaptiveAlphaSampler:
         else:
             a0 = float(self.args.alpha_init)
 
-        print("=== Adaptive perimeter-guided ADMM alpha sampling ===", flush=True)
+        print("=== Adaptive perimeter-guided Fenics alpha sampling ===", flush=True)
         print(
             f"alpha range: [{min(a_lo, a_hi):.6g}, {max(a_lo, a_hi):.6g}], "
             f"num_samples={self.args.num_samples}, alpha_init={a0:.6g}",
@@ -223,7 +188,7 @@ class AdaptiveAlphaSampler:
             f"target perimeter range: [{self.args.perimeter_start:.6g}, {self.args.perimeter_end:.6g}]",
             flush=True,
         )
-        print(f"output root: {self.base_dir}", flush=True)
+        print(f"output root: {self.output_root}", flush=True)
 
         self._recurse(a_lo, a_hi, int(self.args.num_samples), a0)
 
@@ -236,13 +201,8 @@ class AdaptiveAlphaSampler:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description=(
-            "Adaptive ADMM alpha sweep using inverse perimeter-guided sample allocation."
-        )
+        description="Adaptive smooth relax-and-round alpha sweep using perimeter-guided allocation."
     )
-
-    parser.add_argument("--config", type=str, default=CONFIG_FILE, help="Path to admm_config.cfg")
-    parser.add_argument("--mesh-size", type=int, default=None, help="Override MESH_SIZE from config")
 
     parser.add_argument("--alpha-start", type=float, required=True)
     parser.add_argument("--alpha-end", type=float, required=True)
@@ -252,13 +212,22 @@ def main() -> None:
     parser.add_argument("--perimeter-start", type=float, required=True)
     parser.add_argument("--perimeter-end", type=float, required=True)
 
+    parser.add_argument("--mesh-size", type=int, default=64)
+    parser.add_argument("--source_strength", type=float, default=1.0)
+    parser.add_argument("--vol_frac", type=float, default=0.4)
     parser.add_argument("--min-alpha-gap", type=float, default=1e-8)
     parser.add_argument("--alpha-round-digits", type=int, default=12)
     parser.add_argument(
         "--reuse-existing",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Reuse existing run file for an alpha if present (default: true).",
+        help="Reuse an existing HDF5 result for an alpha if present (default: true).",
+    )
+    parser.add_argument(
+        "--output-root",
+        type=str,
+        default="fenics_model_tri_1e-06",
+        help="Root directory for the generated HDF5 files.",
     )
 
     args = parser.parse_args()

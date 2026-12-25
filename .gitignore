@@ -17,9 +17,7 @@ heat_sink/admm_nc/
 heat_sink/oc_method/OC_results*
 heat_sink/relax_and_round_smooth/fenics_model_tri*
 heat_sink/utility_plots/
-heat_sink/relax_and_round_smooth/fenics_run_alpha_sweep.py
-heat_sink/admm_colin/admm_run_alpha_sweep.py
-heat_sink/admm_colin/subproblem1_solver_partial.py
+heat_sink/admm_colin/src/subproblem1_solver_partial.py
 heat_sink/relax_and_round_exact/
 heat_sink/comparison_plots.ipynb
 
@@ -30,7 +28,7 @@ cantilever_problem/admm_nc/
 cantilever_problem/oc_method/OC_results*
 cantilever_problem/relax_and_round_smooth/fenics_model_tri*
 cantilever_problem/cantilever_plots/
-cantilever_problem/admm_colin/subproblem1_solver_partial.py
+cantilever_problem/admm_colin/src/subproblem1_solver_partial.py
 
 
 # Large binary data
@@ -68,4 +66,3 @@ __pycache__/
 *.png
 
 heat_sink/convolution_admm_challenge/
-heat_sink/oc_method/oc_r_sweep.py

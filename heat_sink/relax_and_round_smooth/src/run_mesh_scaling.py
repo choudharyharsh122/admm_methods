@@ -8,7 +8,7 @@ else:
     import fenics_model
 
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[1]
 MESHES = [32, 64, 128, 256, 512]
 
 

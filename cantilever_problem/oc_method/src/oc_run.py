@@ -19,8 +19,8 @@ else:
     import kdtree_filter
 
 
-def tri3_stiffness(xy: np.ndarray) -> np.ndarray:
-    """P1 triangle Laplace stiffness matrix for a CCW triangle."""
+def tri3_stiffness(xy: np.ndarray, E: float = 1.0, nu: float = 0.3) -> np.ndarray:
+    """P1 triangle plane-stress elasticity stiffness matrix for a CCW triangle."""
     x1, y1 = xy[0]
     x2, y2 = xy[1]
     x3, y3 = xy[2]
@@ -31,8 +31,20 @@ def tri3_stiffness(xy: np.ndarray) -> np.ndarray:
 
     b = np.array([y2 - y3, y3 - y1, y1 - y2], dtype=float)
     c = np.array([x3 - x2, x1 - x3, x2 - x1], dtype=float)
-    B = np.vstack([b, c]) / (2.0 * area)
-    return area * (B.T @ B)
+
+    B = np.zeros((3, 6), dtype=float)
+    B[0, 0::2] = b
+    B[1, 1::2] = c
+    B[2, 0::2] = c
+    B[2, 1::2] = b
+    B /= 2.0 * area
+
+    D = (E / (1.0 - nu * nu)) * np.array(
+        [[1.0, nu, 0.0], [nu, 1.0, 0.0], [0.0, 0.0, (1.0 - nu) / 2.0]],
+        dtype=float,
+    )
+
+    return area * (B.T @ D @ B)
 
 def build_unitsquaremesh_right_tri(n):
     """ build a triangular mesh where : the triangles are generated via right diagonal i.e. (a,b)->(a+h,b+h)"""
@@ -72,10 +84,7 @@ def build_unitsquaremesh_right_tri(n):
     bottom_edges = np.asarray(bottom_edges, dtype=int)
     right_edges = np.asarray(right_edges, dtype=int)
 
-    west_nodes = nodenrs[:, 0]
-    north_nodes = nodenrs[-1, :]
-    dirichlet_nodes = np.unique(np.r_[west_nodes, north_nodes]).astype(int)
-
+    dirichlet_nodes = nodenrs[:, 0]
     return coords, tris, tri_type, bottom_edges, right_edges, dirichlet_nodes
 
 def oc_update(
@@ -85,8 +94,11 @@ def oc_update(
 ) -> np.ndarray:
     """Optimality criteria update under box and volume constraints."""
     l1, l2 = 0.0, lambda_max
+    anew = a.copy()
     while (l2 - l1) > bisection_tol:
         lmid = 0.5 * (l1 + l2)
+        if lmid == l1 or lmid == l2:
+            break
         ratio = np.maximum(1e-30, -dc / lmid)
         a_candidate = a * np.sqrt(ratio)
 
@@ -154,14 +166,14 @@ def solve_state_and_compliance(
     KE1 = tri3_stiffness(np.array([[0.0, 0.0], [h, h], [0.0, h]], dtype=float))
 
     nele = tris.shape[0]
-    ndof = coords.shape[0]
+    ndof = 2 * coords.shape[0]
 
-    KE_all = np.zeros((nele, 3, 3), dtype=float)
+    KE_all = np.zeros((nele, 6, 6), dtype=float)
     KE_all[tri_type == 0] = KE0
     KE_all[tri_type == 1] = KE1
 
     kvec = eps + (1.0 - eps) * a ** penal
-    sK = (KE_all.reshape(nele, 9) * kvec[:, None]).ravel()
+    sK = (KE_all.reshape(nele, 36) * kvec[:, None]).ravel()
     K = coo_matrix((sK, (iK, jK)), shape=(ndof, ndof)).tocsc()
 
     U = solve_state(K, F, fixeddofs, dirichlet_values)
@@ -214,7 +226,7 @@ def apply_sigmund_filter(
 
 
 def build_boundary_conditions(coords, mesh_dim, dirichlet_boundaries, bc_values):
-    """Return prescribed nodes, values and edges with natural boundary conditions."""
+    """Return constrained displacement DOFs and their prescribed values."""
     nodenrs = np.arange((mesh_dim + 1)**2).reshape(mesh_dim + 1, mesh_dim + 1)
     boundary_nodes = {
         "north": nodenrs[-1, :],
@@ -222,26 +234,27 @@ def build_boundary_conditions(coords, mesh_dim, dirichlet_boundaries, bc_values)
         "west": nodenrs[:, 0],
         "east": nodenrs[:, -1],
     }
-    node_to_value = {}
-    neumann_edges = []
+    prescribed = {}
     for boundary in dirichlet_boundaries:
-        if boundary not in boundary_nodes:
-            raise ValueError(f"Unknown Dirichlet boundary: {boundary}")
-        # Later boundaries set the value at shared corner nodes.
-        for node in boundary_nodes[boundary]:
-            node_to_value[int(node)] = bc_values.get(boundary, 0.0)
-    if not node_to_value:
-        raise ValueError("At least one Dirichlet boundary is required for the heat solve")
-    for boundary, nodes in boundary_nodes.items():
-        if boundary not in dirichlet_boundaries:
-            neumann_edges.extend(zip(nodes[:-1], nodes[1:]))
-    fixeddofs = np.asarray(sorted(node_to_value), dtype=int)
-    values = np.asarray([node_to_value[node] for node in fixeddofs], dtype=float)
-    return fixeddofs, values, np.asarray(neumann_edges, dtype=int).reshape(-1, 2)
+        side, _, component = boundary.partition("_")
+        if side not in boundary_nodes or component not in ("x", "y"):
+            raise ValueError(f"Expected a displacement component such as west_x, got {boundary}")
+        for node in boundary_nodes[side]:
+            prescribed[2 * node + int(component == "y")] = bc_values.get(boundary, 0.0)
+    fixed = np.asarray(sorted(prescribed), dtype=int)
+    # The supports must remove both translations and the in-plane rotation.
+    if len(fixed) < 3:
+        raise ValueError("Insufficient displacement constraints")
+    points = coords[fixed // 2]
+    modes = np.column_stack((fixed % 2 == 0, fixed % 2 == 1,
+                             np.where(fixed % 2, points[:, 0], -points[:, 1])))
+    if np.linalg.matrix_rank(modes) < 3:
+        raise ValueError("The chosen supports allow rigid motion")
+    return fixed, np.array([prescribed[i] for i in fixed])
 
 
 def solve_state(K, F, fixeddofs, dirichlet_values=None):
-    """Solve the heat equation, including the prescribed-temperature lifting."""
+    """Solve elasticity with prescribed displacements."""
     freedofs = np.setdiff1d(np.arange(F.size), fixeddofs)
     U = np.zeros(F.size, dtype=float)
     if dirichlet_values is not None:
@@ -265,7 +278,6 @@ def run_topology_optimization(
     filter_method: str = "convolution",
     dirichlet_boundaries=None,
     bc_values=None,
-    neumann_value: float = 0.0,
     move: float = 0.2,
     density_min: float = 0.001,
     filter_gamma: float = 1e-3,
@@ -279,35 +291,33 @@ def run_topology_optimization(
     if not np.isfinite(rmin) or rmin <= 0:
         raise ValueError("rmin must be finite and positive")
     if dirichlet_boundaries is None:
-        dirichlet_boundaries = ["north", "west"]
+        dirichlet_boundaries = ["west_x", "west_y"]
     if bc_values is None:
         bc_values = {}
     coords, tris, tri_type, _, _, _ = build_unitsquaremesh_right_tri(mesh_dim)
-    fixeddofs, dirichlet_values, neumann_edges = build_boundary_conditions(
+    fixeddofs, dirichlet_values = build_boundary_conditions(
         coords, mesh_dim, dirichlet_boundaries, bc_values
     )
     nele = tris.shape[0]
-    ndof = coords.shape[0]
+    ndof = 2 * coords.shape[0]
     h = 1.0 / mesh_dim
-    area_tri = 0.5 * h * h
 
     KE0 = tri3_stiffness(np.array([[0.0, 0.0], [h, 0.0], [h, h]], dtype=float))
     KE1 = tri3_stiffness(np.array([[0.0, 0.0], [h, h], [0.0, h]], dtype=float))
-    KE_all = np.zeros((nele, 3, 3), dtype=float)
+    KE_all = np.zeros((nele, 6, 6), dtype=float)
     KE_all[tri_type == 0] = KE0
     KE_all[tri_type == 1] = KE1
 
-    F = np.zeros(ndof, dtype=float)
-    fe = (f0 * area_tri / 3.0) * np.ones(3)
-    for e in range(nele):
-        F[tris[e]] += fe
-    # neumann_value is the natural flux k grad(u).n on the remaining boundaries.
-    for edge in neumann_edges:
-        length = np.linalg.norm(coords[edge[1]] - coords[edge[0]])
-        F[edge] += neumann_value * length / 2.0
+    edofs = np.empty((nele, 6), dtype=int)
+    edofs[:, 0::2] = 2 * tris
+    edofs[:, 1::2] = 2 * tris + 1
+    iK = np.repeat(edofs, 6, axis=1).ravel()
+    jK = np.tile(edofs, (1, 6)).ravel()
 
-    iK = np.repeat(tris, 3, axis=1).ravel()
-    jK = np.tile(tris, (1, 3)).ravel()
+    # Downward point force at the middle node of the right edge.
+    F = np.zeros(ndof, dtype=float)
+    load_node = (mesh_dim // 2) * (mesh_dim + 1) + mesh_dim
+    F[2 * load_node + 1] = -f0
 
     t_filter_start = time.perf_counter()
     if filter_method == "convolution":
@@ -330,14 +340,14 @@ def run_topology_optimization(
         loop += 1
         a_old = a.copy()
         kvec = eps + (1.0 - eps) * a ** penal
-        sK = (KE_all.reshape(nele, 9) * kvec[:, None]).ravel()
+        sK = (KE_all.reshape(nele, 36) * kvec[:, None]).ravel()
         K = coo_matrix((sK, (iK, jK)), shape=(ndof, ndof)).tocsc()
         U = solve_state(K, F, fixeddofs, dirichlet_values)
 
-        # For nonzero prescribed temperatures, compliance needs an adjoint.
+        # For nonzero prescribed displacements, compliance needs an adjoint.
         adjoint = U if not np.any(dirichlet_values) else solve_state(K, F, fixeddofs)
-        Ue = U[tris]
-        ce = np.einsum("ei,eij,ej->e", adjoint[tris], KE_all, Ue)
+        Ue = U[edofs]
+        ce = np.einsum("ei,eij,ej->e", adjoint[edofs], KE_all, Ue)
         dkda = (1.0 - eps) * penal * np.maximum(a, 1e-12) ** (penal - 1)
         dc = -(dkda * ce)
 
@@ -370,14 +380,13 @@ def run_topology_optimization(
             final_change=change,
             converged=change <= tol,
         )
-    # Retain the existing return structure. Memory tracing is disabled.
-    return a, coords, tris, tri_type, fixeddofs, iK, jK, F, runtime_filter, runtime_algorithm, 0
+    return a, coords, tris, tri_type, fixeddofs, iK, jK, F, runtime_filter, runtime_algorithm
 
 
 def save_result(
     output_path, control_cont, control_disc, state_disc, compliance_disc, tv_disc,
     mesh_dim, r, rmin, runtime_filter, runtime_algorithm, runtime_total,
-    runtime_template_prep, runtime_template_filter_algo, peak_memory=0,
+    runtime_template_prep, runtime_template_filter_algo,
     filter_method="convolution", params=None, timings=None,
 ):
     """Keep the existing root datasets so the comparison notebooks can read them."""
@@ -405,7 +414,6 @@ def save_result(
             h5f.attrs["dirichlet_boundaries"] = " ".join(params.DIRICHLET_BOUNDARIES)
             for boundary, value in params.BC_VALUES.items():
                 h5f.attrs[f"dirichlet_value_{boundary}"] = value
-            h5f.attrs["neumann_value"] = params.NEUMANN_VALUE
         h5f.create_dataset("control_cont", data=control_cont)
         h5f.create_dataset("control_disc", data=control_disc)
         h5f.create_dataset("state_disc", data=state_disc)
@@ -426,7 +434,7 @@ def result_path(params, r):
     return output_root / r_folder / f"{mesh_dim}.h5"
 
 
-def run_trial(params, r=None):
+def run_trial(params, r=None, output_path=None):
     """Run and save one radius, optionally overriding the value in the config."""
     r = float(params.R if r is None else r)
     if not np.isfinite(r) or r <= 0:
@@ -442,13 +450,13 @@ def run_trial(params, r=None):
         tol=params.CHANGE_TOL, maxiter=params.ITER_MAX,
         filter_method=params.FILTER_METHOD,
         dirichlet_boundaries=params.DIRICHLET_BOUNDARIES,
-        bc_values=params.BC_VALUES, neumann_value=params.NEUMANN_VALUE,
+        bc_values=params.BC_VALUES,
         move=params.MOVE, density_min=params.DENSITY_MIN,
         filter_gamma=params.FILTER_GAMMA, bisection_tol=params.BISECTION_TOL,
         lambda_max=params.LAMBDA_MAX, timings=timings,
     )
-    control_cont, coords, tris, tri_type, fixeddofs, iK, jK, F, runtime_filter, runtime_algorithm, _ = result
-    _, dirichlet_values, _ = build_boundary_conditions(
+    control_cont, coords, tris, tri_type, fixeddofs, iK, jK, F, runtime_filter, runtime_algorithm = result
+    _, dirichlet_values = build_boundary_conditions(
         coords, mesh_dim, params.DIRICHLET_BOUNDARIES, params.BC_VALUES
     )
     control_disc = discretize_control(control_cont, params.VOL_FRAC)
@@ -460,7 +468,8 @@ def run_trial(params, r=None):
     tv_disc = compute_tv(control_disc, graph, build_scale(graph))
     runtime_total = time.perf_counter() - t_run_start
     runtime_template_filter_algo = runtime_filter + runtime_algorithm
-    output_path = result_path(params, r)
+    if output_path is None:
+        output_path = result_path(params, r)
     saved_params = argparse.Namespace(**vars(params))
     saved_params.R = r
     save_result(
@@ -494,7 +503,7 @@ REQUIRED_CONFIG_TYPES = {
     "LAMBDA_MAX": float,
     "OUTPUT_ROOT": str,
 }
-CONFIG_FILE = Path(__file__).with_name("oc_config.cfg")
+CONFIG_FILE = Path(__file__).resolve().parents[1] / "oc_config.cfg"
 
 
 def load_config(config_path=CONFIG_FILE):
@@ -512,12 +521,11 @@ def load_config(config_path=CONFIG_FILE):
     if missing:
         raise ValueError("Missing required OC config keys: " + ", ".join(sorted(missing)))
     bc = parser["BOUNDARY_CONDITIONS"] if parser.has_section("BOUNDARY_CONDITIONS") else {}
-    config["DIRICHLET_BOUNDARIES"] = bc.get("DIRICHLET_BOUNDARIES", "north west").lower().replace(",", " ").split()
+    config["DIRICHLET_BOUNDARIES"] = bc.get("DIRICHLET_BOUNDARIES", "west_x west_y").lower().replace(",", " ").split()
     config["BC_VALUES"] = {
         boundary: float(bc.get(f"DIRICHLET_VALUE_{boundary.upper()}", "0.0"))
         for boundary in config["DIRICHLET_BOUNDARIES"]
     }
-    config["NEUMANN_VALUE"] = float(bc.get("NEUMANN_VALUE", "0.0"))
     return config
 
 
@@ -545,6 +553,7 @@ def build_parser(description):
 
 def params_from_args(args):
     config = load_config(args.config)
+    config["OUTPUT_ROOT"] = str(CONFIG_FILE.parent / config["OUTPUT_ROOT"])
     overrides = {
         "r": "R", "filter_method": "FILTER_METHOD", "mesh_dim": "MESH_SIZE",
         "volfrac": "VOL_FRAC", "penal": "PENAL", "eps": "EPS",
@@ -567,11 +576,13 @@ def params_from_args(args):
                 "FILTER_GAMMA", "BISECTION_TOL", "LAMBDA_MAX"):
         if config[key] <= 0:
             raise ValueError(f"{key} must be positive")
+    if config["BISECTION_TOL"] >= config["LAMBDA_MAX"]:
+        raise ValueError("BISECTION_TOL must be smaller than LAMBDA_MAX")
     if not 0 < config["EPS"] <= 1:
         raise ValueError("EPS must be in (0, 1]")
     if not 0 < config["DENSITY_MIN"] <= config["VOL_FRAC"] <= 1:
         raise ValueError("Require 0 < DENSITY_MIN <= VOL_FRAC <= 1")
-    if not np.isfinite(config["NEUMANN_VALUE"]) or not all(
+    if not all(
         np.isfinite(value) for value in config["BC_VALUES"].values()
     ):
         raise ValueError("Boundary condition values must be finite")

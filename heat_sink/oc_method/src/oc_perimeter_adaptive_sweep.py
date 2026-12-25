@@ -1,20 +1,50 @@
-"""Adapt the OC radius using the perimeter of each rounded design."""
+"""Adaptive OC sweep in r using perimeter-targeted sample allocation.
+
+Strategy:
+1) Evaluate one r sample.
+2) Use its observed perimeter p to split the remaining sample budget between
+   left/right r-subintervals with the rule:
+       n_right = (p_end - p) / (p_end - p_start) * n_remaining
+       n_left  = (p - p_start) / (p_end - p_start) * n_remaining
+3) Recurse until branch budget is 0 (or 1 sample left, which is evaluated once).
+
+This script reuses the OC solver utilities from oc_r_sweep.py.
+"""
 
 from __future__ import annotations
 
 import argparse
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Tuple
 
 import numpy as np
 
-import h5py
-
 if __package__:
-    from . import oc_run
+    from .oc_r_sweep import (
+        build_exact_filter_template,
+        build_graph,
+        build_scale,
+        build_unitsquaremesh_right_tri,
+        compute_tv,
+        discretize_control,
+        run_topology_optimization,
+        save_result,
+        solve_state_and_compliance,
+    )
 else:
-    import oc_run
+    from oc_r_sweep import (
+        build_exact_filter_template,
+        build_graph,
+        build_scale,
+        build_unitsquaremesh_right_tri,
+        compute_tv,
+        discretize_control,
+        run_topology_optimization,
+        save_result,
+        solve_state_and_compliance,
+    )
 
 
 @dataclass
@@ -30,9 +60,19 @@ class SampleResult:
 class AdaptivePerimeterSampler:
     def __init__(self, args: argparse.Namespace):
         self.args = args
-        self.params = oc_run.params_from_args(args)
         self._cache: Dict[float, SampleResult] = {}
         self.samples: List[SampleResult] = []
+
+        # Template/filter precomputation for all future r values.
+        t_template_start = time.perf_counter()
+        base_coords, base_tris, _, _, _, _ = build_unitsquaremesh_right_tri(args.mesh_dim)
+        base_centroids = base_coords[base_tris].mean(axis=1)
+        rmin_max = max(args.r_start, args.r_end) / args.mesh_dim
+        self.neighbor_template = build_exact_filter_template(base_centroids, rmax=float(rmin_max))
+        self.runtime_template_prep = time.perf_counter() - t_template_start
+
+        self.graph = build_graph(args.mesh_dim, 2 * args.mesh_dim)
+        self.scale = build_scale(self.graph)
 
     def _eval_r(self, r: float) -> SampleResult:
         # Avoid duplicate expensive OC runs due to recursion collisions.
@@ -40,18 +80,62 @@ class AdaptivePerimeterSampler:
         if key in self._cache:
             return self._cache[key]
 
-        root = Path(self.params.OUTPUT_ROOT.format(filter_method=self.params.FILTER_METHOD))
-        folder = f"{r:.4f}"
-        if float(folder) != r:
-            folder = str(r)
-        output_path = root / folder / f"{self.params.MESH_SIZE}.h5"
-        oc_run.run_trial(self.params, r=r, output_path=output_path)
-        with h5py.File(output_path, "r") as run:
-            perimeter = float(run["tv_disc"][()])
-            compliance_disc = float(run["compliance_disc"][()])
-            runtime_filter = run.attrs["runtime_filter"]
-            runtime_algorithm = run.attrs["runtime_algorithm"]
-            runtime_total = run.attrs["runtime_total"]
+        t_run_start = time.perf_counter()
+        rmin = float(r / self.args.mesh_dim)
+
+        print(f"\n=== Running r={r:.10g} (rmin={rmin:.10g}) ===", flush=True)
+        control_cont, coords, tris, tri_type, fixeddofs, iK, jK, F, runtime_filter, runtime_algorithm, _ = run_topology_optimization(
+            mesh_dim=self.args.mesh_dim,
+            volfrac=self.args.volfrac,
+            penal=self.args.penal,
+            rmin=rmin,
+            eps=self.args.eps,
+            f0=self.args.f0,
+            tol=self.args.tol,
+            maxiter=self.args.maxiter,
+            neighbor_template=self.neighbor_template,
+            filter_method="kdtree",
+        )
+
+        control_disc = discretize_control(control_cont, self.args.volfrac)
+        state_disc, compliance_disc = solve_state_and_compliance(
+            control_disc,
+            coords,
+            tris,
+            tri_type,
+            fixeddofs,
+            iK,
+            jK,
+            F,
+            self.args.penal,
+            self.args.eps,
+        )
+        perimeter = compute_tv(control_disc, self.graph, self.scale)
+
+        runtime_total = time.perf_counter() - t_run_start
+        runtime_template_filter_algo = (
+            self.runtime_template_prep + runtime_filter + runtime_algorithm
+        )
+
+        r_folder = f"{r:.4f}"
+        output_path = Path(self.args.output_root) / r_folder / f"{self.args.mesh_dim}.h5"
+        save_result(
+            output_path=output_path,
+            control_cont=control_cont,
+            control_disc=control_disc,
+            state_disc=state_disc,
+            compliance_disc=compliance_disc,
+            tv_disc=perimeter,
+            mesh_dim=self.args.mesh_dim,
+            r=r,
+            rmin=rmin,
+            runtime_filter=runtime_filter,
+            runtime_algorithm=runtime_algorithm,
+            runtime_total=runtime_total,
+            runtime_template_prep=self.runtime_template_prep,
+            runtime_template_filter_algo=runtime_template_filter_algo,
+            filter_method="kdtree",
+        )
 
         result = SampleResult(
             r=r,
@@ -154,8 +238,13 @@ class AdaptivePerimeterSampler:
 
 
 def main() -> None:
-    parser = oc_run.build_parser(__doc__)
-    parser.set_defaults(output_root="OC_results_adaptive")
+    parser = argparse.ArgumentParser(
+        description=(
+            "Adaptive OC sweep over r using perimeter-based recursive sample allocation."
+        )
+    )
+
+    parser.add_argument("--mesh-dim", type=int, default=64)
     parser.add_argument("--r-start", type=float, required=True)
     parser.add_argument("--r-end", type=float, required=True)
     parser.add_argument("--r-init", type=float, default=None)
@@ -164,15 +253,17 @@ def main() -> None:
     parser.add_argument("--perimeter-start", type=float, required=True)
     parser.add_argument("--perimeter-end", type=float, required=True)
 
+    parser.add_argument("--volfrac", type=float, default=0.4)
+    parser.add_argument("--penal", type=float, default=3.0)
+    parser.add_argument("--eps", type=float, default=1e-3)
+    parser.add_argument("--f0", type=float, default=1.0)
+    parser.add_argument("--tol", type=float, default=1e-2)
+    parser.add_argument("--maxiter", type=int, default=200)
     parser.add_argument("--min-r-gap", type=float, default=1e-8)
-
+    parser.add_argument("--output-root", type=str, default=str(Path(__file__).resolve().parents[1] / "OC_results_adaptive"))
 
     args = parser.parse_args()
 
-    if args.r is not None:
-        parser.error("Use --r-init for the initial radius")
-    if not 0 < args.r_start < args.r_end:
-        parser.error("Require 0 < r-start < r-end")
     if args.perimeter_end <= args.perimeter_start:
         raise ValueError("Require --perimeter-end > --perimeter-start")
 

@@ -8,19 +8,31 @@ import os
 import h5py
 import random
 
+
 import numpy as np
 import networkx as nx  
 
 # Local imports
-from design_variables import DesignVariables
+if __package__:
+    from .design_variables import DesignVariables
 
-from subproblem1_solver import (
-    Subproblem1Solver,
-    MaterialInterpolation,
-    generate_unit_square_mesh,
-    build_dirichlet_bc_from_config,
-)
-from subproblem2_solver import Subproblem2Solver
+    from .subproblem1_solver import (
+        Subproblem1Solver,
+        MaterialInterpolation,
+        generate_unit_square_mesh,
+        build_dirichlet_bc_from_config,
+    )
+    from .subproblem2_solver import Subproblem2Solver
+else:
+    from design_variables import DesignVariables
+
+    from subproblem1_solver import (
+        Subproblem1Solver,
+        MaterialInterpolation,
+        generate_unit_square_mesh,
+        build_dirichlet_bc_from_config,
+    )
+    from subproblem2_solver import Subproblem2Solver
 
 
 """
@@ -69,8 +81,6 @@ def save_data(
     idx,
     backend,
     alpha,
-    mesh_dim_x,
-    mesh_dim_y,
     rho_init,
     rho_final,
     final_iter,
@@ -91,9 +101,9 @@ def save_data(
     lam_list,
     track_oc_convergence,
     oc_track_per_admm_iter,
-):
+):  
     mode = "a" if backend == "mergesplit" else "w"
-    with h5py.File(h5_path, mode) as h5f:  # 'a' = append mode
+    with h5py.File(h5_path, mode) as h5f: 
         seed_group = h5f.create_group(f"seed_{seed_idx}")
 
         # --- Metadata ---
@@ -102,8 +112,6 @@ def save_data(
         seed_group.attrs["backend"] = backend
         seed_group.attrs["final_iter"] = final_iter
         seed_group.attrs["alpha"] = alpha
-        seed_group.attrs["mesh_dim_x"] = int(mesh_dim_x)
-        seed_group.attrs["mesh_dim_y"] = int(mesh_dim_y)
         seed_group.attrs["rho_init"] = rho_init
         seed_group.attrs["rho_final"] = rho_final
 
@@ -206,12 +214,6 @@ def run_trial(dim: int, idx: int, params) -> None:
     """
     print(f"=== TRIAL {idx} | dim={dim} ===", flush=True)
 
-    # 2:1 cantilever-style rectangle.
-    mesh_dim_x = int(dim)
-    mesh_dim_y = int(dim)
-    graph_n_x = mesh_dim_y
-    graph_n_y = 2 * mesh_dim_x
-
     
     V_max = params.VOL_FRAC
     f = params.SOURCE_STRENGTH
@@ -235,45 +237,27 @@ def run_trial(dim: int, idx: int, params) -> None:
     for (i, seed_i) in enumerate(seeds):
 
         # --- ADMM variables
-        dv = DesignVariables(seed=42, n_x=graph_n_x, n_y=graph_n_y, Vmax=V_max)
+        dv = DesignVariables(seed=42, size=dim, Vmax=V_max)
         a_k, b_k, lam_k = dv.a, dv.b, dv.lam
         rho_k = rho
 
         print(f"======= Running for seed number {i}, value {seed_i}")
 
         # --- Create mesh and BC ---
-        mesh = generate_unit_square_mesh(mesh_dim_x, mesh_dim_y)
+        mesh = generate_unit_square_mesh(dim)
         
         # Read dirichlet boundaries and values from config
         dirichlet_boundaries = params.DIRICHLET_BOUNDARIES
         bc_values = params.BC_VALUES
         bc = build_dirichlet_bc_from_config(mesh, dirichlet_boundaries, bc_values)
-        # print("dirichlet_nodes (first 20):", bc.dirichlet_nodes[:20])
-        # print("total fixed DOFs:", len(bc.dirichlet_nodes))
-        # print("unique nodes that are fixed:", len(np.unique(bc.dirichlet_nodes // 2)))
-        # print("dirichlet_values (unique):", np.unique(bc.dirichlet_values))
-        # --- Create load vector ---
-        # 2 DOFs (x, y) per node; forces are applied to the y-DOF (index 2*node + 1).
-        source_type = str(getattr(params, "SOURCE_TYPE", "tip")).strip().lower()
-        n_nodes = mesh.coords.shape[0]
-        f_vector = np.zeros(2 * n_nodes, dtype=float)
-        if source_type == "uniform":
-            f_vector[1::2] = -float(params.SOURCE_STRENGTH)
-        else:
-            # Cantilever point load on right edge, mid-height (free node).
-            nnx = mesh_dim_x + 1
-            load_i = mesh_dim_x
-            load_j = mesh_dim_y // 2
-            load_node = int(load_i + load_j * nnx)
-            f_vector[2 * load_node + 1] = -float(params.SOURCE_STRENGTH)
-
-        # print("Force vector non-zeros:", np.where(np.abs(f_vector) > 1e-12)[0])
-        # print("Force values:", f_vector[np.abs(f_vector) > 1e-12])
+        
+        # --- Create load vector (uniform) ---
+        f_vector = np.full(mesh.coords.shape[0], float(params.SOURCE_STRENGTH), dtype=float)
         
         # --- Solver setup ---
         sub2 = Subproblem2Solver(
-            n_x=graph_n_x,
-            n_y=graph_n_y,
+            n_x=dim,
+            n_y=2 * dim,
             alpha=alpha,
             seed=seed_i,
             use_mip=bool(params.USE_MIP),
@@ -284,7 +268,7 @@ def run_trial(dim: int, idx: int, params) -> None:
             bc=bc,
             f=f_vector,
             volfrac=params.VOL_FRAC,
-            material=MaterialInterpolation(penal=3.0, eps=1e-6),
+            material=MaterialInterpolation(penal=3.0, eps=1e-3),
         )
 
         # --- Data storage lists, regular list storing objectives at iter k
@@ -309,25 +293,18 @@ def run_trial(dim: int, idx: int, params) -> None:
         # Mesh-independent primal ADMM residual (RMS disagreement per element).
         infeas_list.append(np.linalg.norm(a_k - b_k) / np.sqrt(len(a_k)))
         #grad_list.append(0.4*np.ones(len(b_k)))
-        u_list.append(np.zeros(2 * (mesh_dim_x + 1) * (mesh_dim_y + 1)))
+        u_list.append(np.zeros((dim+1)*(dim+1)))
         sub1_obj_k, compliance_k, pen_k, _ = sub1.compute_objective(a_k, a_k, lam_k, rho_k)
         compliance_list.append(compliance_k)
         tv_list.append(sub2.compute_TV(a_k, b_k, lam_k, rho_k))
         obj_list.append(compliance_list[-1] + tv_list[-1])
 
         k = 0
-        min_admm_iters = int(getattr(params, "MIN_ADMM_ITERS", 5))
 
-        while k < params.ITER_MAX and (k < min_admm_iters or infeas_list[-1] > params.INFEAS_TOL):
+        while k < params.ITER_MAX and infeas_list[-1] > params.INFEAS_TOL:
                 # --- Subproblem 1 ---
                 t0 = time.perf_counter()
-                b_k1, u_k1, oc_track_sub1 = sub1.solve(
-                    a_k,
-                    b_k,
-                    lam_k,
-                    rho_k,
-                    track_oc_convergence=params.TRACK_OC_CONVERGENCE,
-                )
+                b_k1, u_k1, oc_track_sub1 = sub1.solve(a_k, b_k, lam_k, rho_k, track_oc_convergence=params.TRACK_OC_CONVERGENCE)
                 runtime1_list.append(time.perf_counter() - t0)
 
                 # --- Subproblem 2 ---
@@ -417,7 +394,7 @@ def run_trial(dim: int, idx: int, params) -> None:
                                 flush=True,
                             )
 
-                            if d_bar_k <= params.STAG_THRESH and k >= 10:
+                            if d_bar_k <= params.STAG_THRESH and k>=10:
                                 rho_k *= params.RHO_INCREASE_FACTOR
                                 # Scaled-dual form: keep unscaled multiplier consistent when rho changes.
                                 #lam_k1 /= params.RHO_INCREASE_FACTOR
@@ -459,7 +436,7 @@ def run_trial(dim: int, idx: int, params) -> None:
             base_dir = f"run_data_admm_{penalty_update_method}_{backend}"
         if params.USE_MIP:
             base_dir += "_mip"
-        new_dir = os.path.join(base_dir, str(alpha))
+        new_dir = os.path.join(getattr(params, "OUTPUT_ROOT", METHOD_DIR), base_dir, str(alpha))
         os.makedirs(new_dir, exist_ok=True)
         h5_path = os.path.join(new_dir, f"{dim}.h5")
 
@@ -472,8 +449,6 @@ def run_trial(dim: int, idx: int, params) -> None:
             idx=idx,
             backend=backend,
             alpha=alpha,
-            mesh_dim_x=mesh_dim_x,
-            mesh_dim_y=mesh_dim_y,
             rho_init=params.RHO,
             rho_final=rho_k,
             final_iter=k,
@@ -500,7 +475,6 @@ def run_trial(dim: int, idx: int, params) -> None:
 
 REQUIRED_CONFIG_TYPES = {
     "ITER_MAX": int,
-    "MIN_ADMM_ITERS": int,
     "RHO": float,
     "SEED_INIT": int,
     "USE_PREV": bool,
@@ -508,7 +482,6 @@ REQUIRED_CONFIG_TYPES = {
     "BACKEND": str,
     "CUTOFF_TIME": float,
     "SOURCE_STRENGTH": float,
-    "SOURCE_TYPE": str,
     "VOL_FRAC": float,
     "MESH_SIZE": int,
     "ALPHA": float,
@@ -523,7 +496,8 @@ REQUIRED_CONFIG_TYPES = {
 }
 
 
-CONFIG_FILE = os.path.join(os.path.dirname(__file__), "admm_config.cfg")
+METHOD_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CONFIG_FILE = os.path.join(METHOD_DIR, "admm_config.cfg")
 
 
 def parse_cfg_value(key: str, raw_value: str):

@@ -65,7 +65,7 @@ except ImportError:
 # turn off redundant output in parallel
 parameters["std_out_all_processes"] = False
 
-CONFIG_FILE = Path(__file__).with_name("fenics_config.cfg")
+CONFIG_FILE = Path(__file__).resolve().parents[1] / "fenics_config.cfg"
 
 
 def load_config(path):
@@ -77,16 +77,8 @@ def load_config(path):
     general = parser["general_config"]
     bc = parser["BOUNDARY_CONDITIONS"]
     sides = bc["dirichlet_boundaries"].lower().replace(",", " ").split()
-    valid = {side + "_" + axis for side in ("west", "east", "south", "north") for axis in "xy"}
-    if not sides or set(sides) - valid:
-        raise ValueError("Specify displacement components such as west_x west_y")
-    # Constrain both translations and rotation of the beam.
-    x_sides = {b[:-2] for b in sides if b.endswith("_x")}
-    y_sides = {b[:-2] for b in sides if b.endswith("_y")}
-    rotation_fixed = (x_sides & {"west", "east"} or y_sides & {"north", "south"}
-                      or len(x_sides) > 1 or len(y_sides) > 1)
-    if not x_sides or not y_sides or not rotation_fixed:
-        raise ValueError("The chosen supports allow rigid motion")
+    if not sides or set(sides) - {"north", "south", "west", "east"}:
+        raise ValueError("Select at least one Dirichlet side from north, south, west, east")
     return argparse.Namespace(
         alpha=float(problem["alpha"]), mesh_size=int(problem["mesh_size"]),
         source_strength=float(problem["source_strength"]), vol_frac=float(problem["vol_frac"]),
@@ -96,6 +88,7 @@ def load_config(path):
         newton_iter_max=int(solver["newton_iter_max"]), seed_init=int(general["seed_init"]),
         output_root=general["output_root"], dirichlet_boundaries=sides,
         bc_values={side: bc.getfloat("dirichlet_value_" + side, fallback=0.0) for side in sides},
+        neumann_value=bc.getfloat("neumann_value", fallback=0.0),
     )
 
 
@@ -114,6 +107,7 @@ def build_parser(description):
 
 def params_from_args(args):
     params = load_config(args.config)
+    params.output_root = str(CONFIG_FILE.parent / params.output_root)
     for name in ("source_strength", "vol_frac", "output_root", "iter_max", "mesh_size"):
         value = getattr(args, name)
         if value is not None:
@@ -137,31 +131,22 @@ class BoundarySide(SubDomain):
         return on_boundary and near(x[self.axis], self.value)
 
 
-class RightMid(SubDomain):
-    def __init__(self, n):
-        super().__init__()
-        self.tol = 1.0 / n
-
-    def inside(self, x, on_boundary):
-        return on_boundary and near(x[0], 1.0) and near(x[1], 0.5, self.tol)
-
-
-def forward(a, P, traction, load_ds, bc, args):
-    """Solve the original cantilever elasticity problem for a DG0 density."""
-    u = Function(P, name="Displacement")
+def forward(a, f, bc, args):
+    """Solve the forward problem for a given material distribution."""
+    P = f.function_space()
+    u = Function(P, name="Temperature")
     v = TestFunction(P)
-    E = args.eps + (1.0 - args.eps) * a**args.penal
-    nu = 0.3
-    strain = sym(grad(u))
-    stress = E / (1.0 - nu**2) * (
-        (1.0 - nu) * strain + nu * tr(strain) * Identity(2) + nu * strain
-    )
-    F = inner(stress, sym(grad(v))) * dx - inner(traction, v) * load_ds
+    k = Constant(args.eps) + (1 - Constant(args.eps)) * a ** Constant(args.penal)
+    F = inner(grad(v), k * grad(u)) * dx - f * v * dx
+    # Test functions vanish on the prescribed sides.
+    if args.neumann_value:
+        F -= Constant(args.neumann_value) * v * ds
     solve(F == 0, u, bc, solver_parameters={
         "newton_solver": {
-            "linear_solver": "mumps",
             "absolute_tolerance": args.newton_tol,
             "maximum_iterations": args.newton_iter_max,
+            "report": False,
+            "error_on_nonconvergence": False,
         }
     })
     return u
@@ -218,39 +203,26 @@ def solve_and_save(args, alpha_val, n):
     t_run_start = time.perf_counter()
     mesh = UnitSquareMesh(n, n)
     A = FunctionSpace(mesh, "DG", 0)  # function space for control
-    P = VectorFunctionSpace(mesh, "CG", 1)
+    P = FunctionSpace(mesh, "CG", 1)  # function space for solution
     dx = Measure("dx", domain=mesh)
+    f = interpolate(Constant(src), P)  # the volume source term for the PDE
     dS = Measure("dS", domain=mesh)
     eps_tv = args.eps_tv
-
-    bc = []
-    for boundary in args.dirichlet_boundaries:
-        side, axis = boundary.split("_")
-        bc.append(DirichletBC(P.sub("xy".index(axis)), Constant(args.bc_values[boundary]),
-                              BoundarySide(side)))
-
-    boundaries = MeshFunction("size_t", mesh, mesh.topology().dim() - 1)
-    boundaries.set_all(0)
-    RightMid(n).mark(boundaries, 2)
-    load_ds = Measure("ds", domain=mesh, subdomain_data=boundaries)(2)
-    # Normalize by the actual marked length, also on odd meshes.
-    load_length = float(assemble(Constant(1.0) * load_ds, annotate=False))
-    if load_length <= 0:
-        raise ValueError("No facets marked on the loaded edge")
-    traction = Constant((0.0, -src / load_length))
+    bc = [DirichletBC(P, Constant(args.bc_values[side]), BoundarySide(side))
+          for side in args.dirichlet_boundaries]
 
     t_relax_round_start = time.perf_counter()
     t0 = time.perf_counter()
     a = Function(A)
     a_np = args.vol_frac*np.ones(2*n**2)
     a.vector().set_local(a_np)
-    u = forward(a, P, traction, load_ds, bc, args)  # solve the forward problem once.
+    u = forward(a, f, bc, args)  # solve the forward problem once.
     t_forward = (time.perf_counter() - t0)
 
     lb = 0.0
     ub = 1.0
 
-    F_form = inner(traction, u) * load_ds
+    F_form = f * u * dx
     TV_form = alpha * (sqrt((1+2*eps_tv)*jump(a)**2 + eps_tv) - eps_tv) * dS
 
     AL_form = F_form + TV_form
@@ -285,7 +257,7 @@ def solve_and_save(args, alpha_val, n):
     # Solve forward problem with discrete control
     a_func = Function(A)
     a_func.vector().set_local(a_disc)
-    u_disc = forward(a_func, P, traction, load_ds, bc, args)
+    u_disc = forward(a_func, f, bc, args)
 
     # Compute a graph-based perimeter on the final discrete control.
     graph = build_graph(n, 2 * n)
@@ -293,16 +265,16 @@ def solve_and_save(args, alpha_val, n):
     perimeter = compute_tv(np.asarray(a_disc, dtype=float), graph, scale)
 
     # Compute objectives for continuous and discrete
-    u_opt = forward(a_opt, P, traction, load_ds, bc, args)
+    u_opt = forward(a_opt, f, bc, args)
 
-    F_form_cont = inner(traction, u_opt) * load_ds
+    F_form_cont = f * u_opt * dx
     TV_form_cont = alpha * sqrt(jump(a_opt)**2 + eps_tv) * dS
 
     comp_cont = assemble(F_form_cont)
     tv_cont = assemble(TV_form_cont) / alpha
     obj_cont = comp_cont + assemble(TV_form_cont)
 
-    F_form_disc = inner(traction, u_disc) * load_ds
+    F_form_disc = f * u_disc * dx
     TV_form_disc = alpha * sqrt(jump(a_func)**2 + eps_tv) * dS
     comp_disc = assemble(F_form_disc)
     tv_disc = assemble(TV_form_disc) / alpha
@@ -350,7 +322,7 @@ def solve_and_save(args, alpha_val, n):
         summary.attrs["optimizer_maximum_iterations"] = args.iter_max
         summary.attrs["optimizer_acceptable_tol"] = args.acceptable_tol
         for key in ("source_strength", "penal", "eps", "eps_tv", "seed_init",
-                    "newton_tol", "newton_iter_max"):
+                    "newton_tol", "newton_iter_max", "neumann_value"):
             summary.attrs[key] = getattr(args, key)
         summary.attrs["dirichlet_boundaries"] = " ".join(args.dirichlet_boundaries)
         for side, value in args.bc_values.items():

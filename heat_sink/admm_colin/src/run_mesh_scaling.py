@@ -1,14 +1,13 @@
 """Run ADMM-R&R and ADMM-MIP on the comparison meshes."""
 import argparse
 import datetime
-import os
 from pathlib import Path
 import random
 import shutil
 import tempfile
 
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[1]
 MESHES = [32, 64, 128, 256, 512]
 # Match the existing runtime comparison in admm_oc_colin_comparison.ipynb.
 METHODS = {
@@ -18,21 +17,19 @@ METHODS = {
 
 
 def run_mesh(params, idx, output):
-    import admm_run
+    if __package__:
+        from . import admm_run
+    else:
+        import admm_run
 
     params.MESH_SIZE = int(output.stem)
     admm_run.np.random.seed(params.SEED_INIT)
     random.seed(params.SEED_INIT)
     output.parent.mkdir(parents=True, exist_ok=True)
-    # admm_run writes relative to the working directory. Stage a complete
-    # run before replacing any existing result on the same filesystem.
+    # Stage a complete run before replacing any existing result.
     with tempfile.TemporaryDirectory(dir=output.parent) as workdir:
-        cwd = Path.cwd()
-        try:
-            os.chdir(workdir)
-            admm_run.run_trial(dim=params.MESH_SIZE, idx=idx, params=params)
-        finally:
-            os.chdir(cwd)
+        params.OUTPUT_ROOT = workdir
+        admm_run.run_trial(dim=params.MESH_SIZE, idx=idx, params=params)
         result, = Path(workdir).glob(f"run_data_admm_*/{params.ALPHA}/{output.name}")
         if output.exists():
             stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
@@ -68,7 +65,10 @@ def main():
             if args.dry_run:
                 continue
             if config is None:
-                import admm_run
+                if __package__:
+                    from . import admm_run
+                else:
+                    import admm_run
                 config = admm_run.load_config(str(args.config))
             params = argparse.Namespace(**config)
             params.BACKEND = backend

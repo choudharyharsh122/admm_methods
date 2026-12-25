@@ -8,7 +8,7 @@ else:
     import oc_run
 
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[1]
 # Match the inputs of the saved convolution and Sigmund benchmarks.
 RADII = {32: 2.308, 64: 3.265, 128: 4.617, 256: 6.53, 512: 9.234}
 

@@ -21,7 +21,10 @@ from typing import Dict, List, Optional, Tuple
 import h5py
 import numpy as np
 
-from admm_run import CONFIG_FILE, load_config, run_trial
+if __package__:
+    from .admm_run import CONFIG_FILE, load_config, run_trial
+else:
+    from admm_run import CONFIG_FILE, load_config, run_trial
 
 
 def _safe_last(ds: h5py.Dataset) -> float:
@@ -80,7 +83,7 @@ class AdaptiveAlphaSampler:
         self.base_params = argparse.Namespace(**cfg)
         self.mesh_size = int(args.mesh_size if args.mesh_size is not None else self.base_params.MESH_SIZE)
 
-        self.base_dir = Path(_infer_base_dir(self.base_params))
+        self.base_dir = Path(CONFIG_FILE).parent / _infer_base_dir(self.base_params)
         self.cache: Dict[float, SampleResult] = {}
         self.samples: List[SampleResult] = []
         self.run_idx = 0

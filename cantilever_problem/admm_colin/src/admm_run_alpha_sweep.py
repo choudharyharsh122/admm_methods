@@ -17,7 +17,10 @@ from typing import Iterable, List, Tuple
 
 import numpy as np
 
-from admm_run import CONFIG_FILE, load_config, run_trial
+if __package__:
+    from .admm_run import CONFIG_FILE, load_config, run_trial
+else:
+    from admm_run import CONFIG_FILE, load_config, run_trial
 
 
 def _parse_float_list(raw: str) -> List[float]:
