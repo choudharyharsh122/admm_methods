@@ -71,7 +71,7 @@ class AdaptivePerimeterSampler:
         rmin = float(r / self.args.mesh_dim)
 
         print(f"\n=== Running r={r:.10g} (rmin={rmin:.10g}) ===", flush=True)
-        control_cont, coords, tris, tri_type, fixeddofs, iK, jK, F, runtime_filter, runtime_algorithm = run_topology_optimization(
+        control_cont, coords, tris, tri_type, fixeddofs, iK, jK, F, runtime_filter, runtime_algorithm, _ = run_topology_optimization(
             mesh_dim=self.args.mesh_dim,
             volfrac=self.args.volfrac,
             penal=self.args.penal,
@@ -81,10 +81,11 @@ class AdaptivePerimeterSampler:
             tol=self.args.tol,
             maxiter=self.args.maxiter,
             neighbor_template=self.neighbor_template,
+            filter_method="kdtree",
         )
 
         control_disc = discretize_control(control_cont, self.args.volfrac)
-        _, compliance_disc = solve_state_and_compliance(
+        state_disc, compliance_disc = solve_state_and_compliance(
             control_disc,
             coords,
             tris,
@@ -109,6 +110,7 @@ class AdaptivePerimeterSampler:
             output_path=output_path,
             control_cont=control_cont,
             control_disc=control_disc,
+            state_disc=state_disc,
             compliance_disc=compliance_disc,
             tv_disc=perimeter,
             mesh_dim=self.args.mesh_dim,
@@ -119,6 +121,7 @@ class AdaptivePerimeterSampler:
             runtime_total=runtime_total,
             runtime_template_prep=self.runtime_template_prep,
             runtime_template_filter_algo=runtime_template_filter_algo,
+            filter_method="kdtree",
         )
 
         result = SampleResult(

@@ -1,19 +1,15 @@
 from fenics import *
 from fenics_adjoint import *
 import numpy as np
-import matplotlib.pyplot as plt
+import configparser
+from pathlib import Path
+from pyadjoint import set_working_tape
 import networkx as nx
 import math
 import time
 import os
-import sys
 import argparse
 import h5py
-from scipy.sparse import lil_matrix, csr_matrix, csc_matrix
-from scipy.sparse.linalg import spsolve, cg, gmres, spilu, LinearOperator
-from scipy.sparse.linalg import use_solver  # optional, for legacy
-import warnings
-
 set_log_active(False)                  # globally disable all DOLFIN log_output
 set_log_level(LogLevel.ERROR)
 
@@ -68,111 +64,117 @@ except ImportError:
 
 # turn off redundant output in parallel
 parameters["std_out_all_processes"] = False
-#Next we define some constants, and the Solid Isotropic Material with Penalisation (SIMP) rule.
 
-p = Constant(3)  # power used in the solid isotropic material
-# with penalisation (SIMP) rule, to encourage the control
-# solution to attain either 0 or 1
-eps = Constant(1.0e-6)  # epsilon used in the solid isotropic material
-
-def simp_k(a):
-    """Solid isotropic material with penalisation (SIMP) conductivity
-  rule, equation (11)."""
-    return eps + (1 - eps) * a ** p
+CONFIG_FILE = Path(__file__).with_name("fenics_config.cfg")
 
 
-# ------------------------------------------------------------------
-# Boundary markers
-# ------------------------------------------------------------------
-class Left(SubDomain):
-    """Left edge – fully clamped (Dirichlet)."""
+def load_config(path):
+    parser = configparser.ConfigParser(inline_comment_prefixes=("#", ";"), interpolation=None)
+    with open(path) as config:
+        parser.read_file(config)
+    problem = parser["problem_config"]
+    solver = parser["solver_config"]
+    general = parser["general_config"]
+    bc = parser["BOUNDARY_CONDITIONS"]
+    sides = bc["dirichlet_boundaries"].lower().replace(",", " ").split()
+    valid = {side + "_" + axis for side in ("west", "east", "south", "north") for axis in "xy"}
+    if not sides or set(sides) - valid:
+        raise ValueError("Specify displacement components such as west_x west_y")
+    # Constrain both translations and rotation of the beam.
+    x_sides = {b[:-2] for b in sides if b.endswith("_x")}
+    y_sides = {b[:-2] for b in sides if b.endswith("_y")}
+    rotation_fixed = (x_sides & {"west", "east"} or y_sides & {"north", "south"}
+                      or len(x_sides) > 1 or len(y_sides) > 1)
+    if not x_sides or not y_sides or not rotation_fixed:
+        raise ValueError("The chosen supports allow rigid motion")
+    return argparse.Namespace(
+        alpha=float(problem["alpha"]), mesh_size=int(problem["mesh_size"]),
+        source_strength=float(problem["source_strength"]), vol_frac=float(problem["vol_frac"]),
+        penal=float(problem["penal"]), eps=float(problem["eps"]), eps_tv=float(problem["eps_tv"]),
+        iter_max=int(solver["iter_max"]), acceptable_tol=float(solver["acceptable_tol"]),
+        print_level=int(solver["print_level"]), newton_tol=float(solver["newton_tol"]),
+        newton_iter_max=int(solver["newton_iter_max"]), seed_init=int(general["seed_init"]),
+        output_root=general["output_root"], dirichlet_boundaries=sides,
+        bc_values={side: bc.getfloat("dirichlet_value_" + side, fallback=0.0) for side in sides},
+    )
+
+
+def build_parser(description):
+    parser = argparse.ArgumentParser(description=description)
+    parser.add_argument("--config", type=Path, default=CONFIG_FILE)
+    meshes = parser.add_mutually_exclusive_group()
+    meshes.add_argument("--mesh-size", type=int)
+    meshes.add_argument("--mesh-list", help="Comma-separated mesh sizes")
+    parser.add_argument("--source-strength", "--source_strength", type=float)
+    parser.add_argument("--vol-frac", "--vol_frac", type=float)
+    parser.add_argument("--output-root")
+    parser.add_argument("--maxiter", dest="iter_max", type=int)
+    return parser
+
+
+def params_from_args(args):
+    params = load_config(args.config)
+    for name in ("source_strength", "vol_frac", "output_root", "iter_max", "mesh_size"):
+        value = getattr(args, name)
+        if value is not None:
+            setattr(params, name, value)
+    if not 0 < params.vol_frac <= 1 or not 0 < params.eps <= 1:
+        raise ValueError("VOL_FRAC and EPS must be in (0, 1]")
+    for name in ("eps_tv", "penal", "iter_max", "acceptable_tol", "newton_tol", "newton_iter_max"):
+        value = getattr(params, name)
+        if not math.isfinite(value) or value <= 0:
+            raise ValueError(f"{name} must be finite and positive")
+    return params
+
+
+class BoundarySide(SubDomain):
+    def __init__(self, side):
+        super().__init__()
+        self.axis = 0 if side in ("west", "east") else 1
+        self.value = 0.0 if side in ("west", "south") else 1.0
+
     def inside(self, x, on_boundary):
-        return near(x[0], 0.0) and on_boundary
+        return on_boundary and near(x[self.axis], self.value)
+
 
 class RightMid(SubDomain):
-    """Small segment around the mid-point of the right edge
-       (used for a distributed traction that approximates a point load)."""
+    def __init__(self, n):
+        super().__init__()
+        self.tol = 1.0 / n
+
     def inside(self, x, on_boundary):
-        # tolerance ≈ one element height
-        tol = 1.0 / n
-        return (near(x[0], 1.0) and
-                near(x[1], 0.5, tol) and
-                on_boundary)
+        return on_boundary and near(x[0], 1.0) and near(x[1], 0.5, self.tol)
 
 
-# class WestNorth(SubDomain):
-#     """The top and left boundary of the unitsquare, used to enforce the Dirichlet boundary condition."""
-
-#     def inside(self, x, on_boundary):
-#         return (x[0] == 0.0 or x[1] == 1.0) and on_boundary
-    
-
-def forward(a, f0, bc):
-    """
-    Solve the linear-elasticity forward problem for a given density a(x).
-    
-    a   : density Function (DG0)
-    f0  : total downward force (float)
-    bc  : list of DirichletBCs defined on the VECTOR space V
-    """
-    # ---------------------------------------------------------------
-    # IMPORTANT: use the VECTOR space V, never the old scalar space P
-    # ---------------------------------------------------------------
+def forward(a, P, traction, load_ds, bc, args):
+    """Solve the original cantilever elasticity problem for a DG0 density."""
     u = Function(P, name="Displacement")
     v = TestFunction(P)
-
-    # Material
-    E0  = 1.0          # base Young modulus
-    nu  = 0.3          # Poisson ratio
-    p   = 3.0          # SIMP penalty
-    eps = 1e-6         # void stiffness (prevents singularity)
-
-    # SIMP interpolation of Young modulus
-    E = eps + (1.0 - eps) * a**p
-
-    # Strain
-    def epsilon(w):
-        return sym(grad(w))
-
-    # Stress (plane strain, written with E and ν only)
-    def sigma(w):
-        eps_w = epsilon(w)
-        factor = E / (1.0 - nu**2)
-        return factor * (
-            (1.0 - nu) * eps_w
-            + nu * tr(eps_w) * Identity(2)
-            + nu * eps_w          # wait – better use the matrix form above to avoid mistakes
-        )
-
-    # Load region (right-edge mid-height)
-    class RightMid(SubDomain):
-        def inside(self, x, on_boundary):
-            tol = 1.0 / n
-            return near(x[0], 1.0) and near(x[1], 0.5, tol) and on_boundary
-
-    boundaries = MeshFunction("size_t", mesh, mesh.topology().dim() - 1)
-    boundaries.set_all(0)
-    RightMid().mark(boundaries, 2)
-    ds = Measure("ds", domain=mesh, subdomain_data=boundaries)
-
-    load_length = 2.0 / n
-    traction = Constant((0.0, -f0 / load_length))
-
-    # Residual
-    F = inner(sigma(u), epsilon(v)) * dx - inner(traction, v) * ds(2)
-
-    solve(F == 0, u, bc,
-          solver_parameters={"newton_solver": {"linear_solver": "mumps"}})
+    E = args.eps + (1.0 - args.eps) * a**args.penal
+    nu = 0.3
+    strain = sym(grad(u))
+    stress = E / (1.0 - nu**2) * (
+        (1.0 - nu) * strain + nu * tr(strain) * Identity(2) + nu * strain
+    )
+    F = inner(stress, sym(grad(v))) * dx - inner(traction, v) * load_ds
+    solve(F == 0, u, bc, solver_parameters={
+        "newton_solver": {
+            "linear_solver": "mumps",
+            "absolute_tolerance": args.newton_tol,
+            "maximum_iterations": args.newton_iter_max,
+        }
+    })
     return u
+
 
 class VolumeConstraint(InequalityConstraint):
     """A class that enforces the volume constraint g(a) = V - a*dx >= 0."""
 
-    def __init__(self, V):
+    def __init__(self, V, A):
         self.V = float(V)
         self.smass = assemble(TestFunction(A) * Constant(1) * dx)
         self.tmpvec = Function(A)
-    
+
     def function(self, m):
         from pyadjoint.reduced_functional_numpy import set_local
         set_local(self.tmpvec, m)
@@ -193,190 +195,214 @@ class VolumeConstraint(InequalityConstraint):
 
 
 
-if __name__ == "__main__":
+def run_trial(args, alpha_val=None, n=None):
+    """Solve one independent alpha/mesh pair and save the rounded design."""
+    alpha_val = args.alpha if alpha_val is None else float(alpha_val)
+    n = args.mesh_size if n is None else int(n)
+    if not math.isfinite(alpha_val) or alpha_val <= 0 or n < 1:
+        raise ValueError("Alpha and mesh size must be positive")
+    # Keep previous solves out of the adjoint tape during a sweep.
+    with set_working_tape():
+        return solve_and_save(args, alpha_val, n)
 
-    # Parse command line arguments
-    parser = argparse.ArgumentParser(description="Topology Optimization with FEniCS")
-    parser.add_argument("--alpha", type=str, required=True, help="Comma-separated list of alpha values (e.g., '1e-5,1e-4,1e-3')")
-    parser.add_argument("--mesh-list", type=str, required=True, help="Comma-separated list of mesh sizes (e.g., '64,128,256')")
-    parser.add_argument("--source_strength", type=float, default=1.0)
-    parser.add_argument("--vol_frac", type=float, default=0.4)
+
+def solve_and_save(args, alpha_val, n):
+    np.random.seed(args.seed_init)
+    V = Constant(args.vol_frac)
+    src = args.source_strength
+    alpha = Constant(alpha_val)
+    print(f"\n{'='*60}")
+    print(f"Running: alpha={alpha_val}, mesh_size={n}", flush=True)
+    print(f"{'='*60}\n")
+
+    t_run_start = time.perf_counter()
+    mesh = UnitSquareMesh(n, n)
+    A = FunctionSpace(mesh, "DG", 0)  # function space for control
+    P = VectorFunctionSpace(mesh, "CG", 1)
+    dx = Measure("dx", domain=mesh)
+    dS = Measure("dS", domain=mesh)
+    eps_tv = args.eps_tv
+
+    bc = []
+    for boundary in args.dirichlet_boundaries:
+        side, axis = boundary.split("_")
+        bc.append(DirichletBC(P.sub("xy".index(axis)), Constant(args.bc_values[boundary]),
+                              BoundarySide(side)))
+
+    boundaries = MeshFunction("size_t", mesh, mesh.topology().dim() - 1)
+    boundaries.set_all(0)
+    RightMid(n).mark(boundaries, 2)
+    load_ds = Measure("ds", domain=mesh, subdomain_data=boundaries)(2)
+    # Normalize by the actual marked length, also on odd meshes.
+    load_length = float(assemble(Constant(1.0) * load_ds, annotate=False))
+    if load_length <= 0:
+        raise ValueError("No facets marked on the loaded edge")
+    traction = Constant((0.0, -src / load_length))
+
+    t_relax_round_start = time.perf_counter()
+    t0 = time.perf_counter()
+    a = Function(A)
+    a_np = args.vol_frac*np.ones(2*n**2)
+    a.vector().set_local(a_np)
+    u = forward(a, P, traction, load_ds, bc, args)  # solve the forward problem once.
+    t_forward = (time.perf_counter() - t0)
+
+    lb = 0.0
+    ub = 1.0
+
+    F_form = inner(traction, u) * load_ds
+    TV_form = alpha * (sqrt((1+2*eps_tv)*jump(a)**2 + eps_tv) - eps_tv) * dS
+
+    AL_form = F_form + TV_form
+    J = assemble(AL_form)            # assemble ONCE
+
+    m  = Control(a)
+    Jhat = ReducedFunctional(J, m)
+
+    t0 = time.perf_counter()
+    problem = MinimizationProblem(Jhat, bounds=(lb, ub), constraints=VolumeConstraint(V, A))
+
+    parameters={
+        "acceptable_tol":     args.acceptable_tol,
+        "maximum_iterations": args.iter_max,
+        "print_level":        args.print_level,
+        "file_print_level":   0
+    }
+    solver = IPOPTSolver(problem, parameters=parameters)
+    a_opt = solver.solve()
+    t_opt = time.perf_counter() - t0
+    tot_time = t_opt
+
+    # Discretize a_opt
+    K = int(2 * n * n * args.vol_frac)
+    cont_a = a_opt.vector().get_local()
+    idx_sorted = np.argsort(cont_a)[::-1]
+    top_idx = idx_sorted[:K]
+    a_disc = np.zeros_like(cont_a, dtype=int)
+    a_disc[top_idx] = 1
+    t_relax_round = time.perf_counter() - t_relax_round_start
+
+    # Solve forward problem with discrete control
+    a_func = Function(A)
+    a_func.vector().set_local(a_disc)
+    u_disc = forward(a_func, P, traction, load_ds, bc, args)
+
+    # Compute a graph-based perimeter on the final discrete control.
+    graph = build_graph(n, 2 * n)
+    scale = build_scale(graph)
+    perimeter = compute_tv(np.asarray(a_disc, dtype=float), graph, scale)
+
+    # Compute objectives for continuous and discrete
+    u_opt = forward(a_opt, P, traction, load_ds, bc, args)
+
+    F_form_cont = inner(traction, u_opt) * load_ds
+    TV_form_cont = alpha * sqrt(jump(a_opt)**2 + eps_tv) * dS
+
+    comp_cont = assemble(F_form_cont)
+    tv_cont = assemble(TV_form_cont) / alpha
+    obj_cont = comp_cont + assemble(TV_form_cont)
+
+    F_form_disc = inner(traction, u_disc) * load_ds
+    TV_form_disc = alpha * sqrt(jump(a_func)**2 + eps_tv) * dS
+    comp_disc = assemble(F_form_disc)
+    tv_disc = assemble(TV_form_disc) / alpha
+    obj_disc = comp_disc + assemble(TV_form_disc)
+
+    # Print results
+    print(f"Mesh size: {n} x {n}", flush=True)
+    print(f"    Continuous: obj={np.float64(obj_cont):.6f}, comp={np.float64(comp_cont):.6f}, TV={np.float64(tv_cont):.6f}", flush=True)
+    print(f"    Discrete:   obj={np.float64(obj_disc):.6f}, comp={np.float64(comp_disc):.6f}, TV={np.float64(tv_disc):.6f}", flush=True)
+    print(f"    Runtime: {np.float64(tot_time):.2f}s", flush=True)
+
+    # Save data to h5py
+    output_root = args.output_root.format(eps_tv=eps_tv)
+    save_dir = os.path.join(output_root, str(alpha_val))
+    t_run_total = time.perf_counter() - t_run_start
+    os.makedirs(save_dir, exist_ok=True)
+
+    h5_path = f"{save_dir}/{n}.h5"
+    # Save to h5py
+    with h5py.File(h5_path, "a") as h5f:
+        summary = h5f.require_group("summary")
+
+        # wipe previous content (safe for reruns)
+        for key in list(summary.keys()):
+            del summary[key]
+        for key in list(summary.attrs.keys()):
+            del summary.attrs[key]
+
+        # Metadata (force native scalars)
+        summary.attrs["dim"] = np.int64(n)
+        summary.attrs["alpha"] = np.float64(alpha)
+        summary.attrs["V_frac"] = np.float64(V)
+
+        # Runtime information
+        # Preserve the legacy optimizer-only runtime_total attribute.
+        summary.attrs["runtime_total"] = np.float64(tot_time)
+        summary.attrs["runtime_total_scope"] = "IPOPT problem construction and solve"
+        summary.attrs["runtime_optimization"] = np.float64(t_opt)
+        summary.attrs["runtime_forward"] = np.float64(t_forward)
+        summary.attrs["runtime_relax_round"] = np.float64(t_relax_round)
+        summary.attrs["runtime_relax_round_scope"] = "initial forward solve, objective setup, optimization and rounding; excludes mesh setup and postprocessing"
+        summary.attrs["runtime_run_total"] = np.float64(t_run_total)
+        summary.attrs["runtime_run_total_scope"] = "mesh setup through postprocessing; excludes HDF5 save"
+        summary.attrs["runtime_units"] = "seconds"
+        summary.attrs["optimizer_maximum_iterations"] = args.iter_max
+        summary.attrs["optimizer_acceptable_tol"] = args.acceptable_tol
+        for key in ("source_strength", "penal", "eps", "eps_tv", "seed_init",
+                    "newton_tol", "newton_iter_max"):
+            summary.attrs[key] = getattr(args, key)
+        summary.attrs["dirichlet_boundaries"] = " ".join(args.dirichlet_boundaries)
+        for side, value in args.bc_values.items():
+            summary.attrs["dirichlet_value_" + side] = value
+        # summary.attrs["runtime_solver"] = np.float64(t_solver)
+        # summary.attrs["runtime_disc"] = np.float64(t_disc)
+
+        # helper
+        def save(name, data):
+            if name in summary:
+                del summary[name]
+            summary.create_dataset(name, data=data)
+
+        # Continuous solution values
+        save("cont_objective", np.float64(obj_cont))
+        save("cont_TV", np.float64(tv_cont))
+        save("cont_compliance", np.float64(comp_cont))
+
+        # Discrete solution values
+        save("disc_objective", np.float64(obj_disc))
+        save("disc_TV", np.float64(tv_disc))
+        save("disc_compliance", np.float64(comp_disc))
+        save("perimeter", np.float64(perimeter))
+        save("tv_disc", np.float64(perimeter))
+
+        # Controls and solutions (ensure numeric arrays)
+        save("a_opt",  a_opt.vector().get_local())
+        save("a_disc", np.asarray(a_disc, dtype=np.float64))
+        save("u_opt",  u_opt.vector().get_local())
+        save("u_disc", u_disc.vector().get_local())
+
+    print(f"Saved {h5_path}", flush=True)
+    return Path(h5_path)
+
+
+def main():
+    parser = build_parser("Run smooth relax-and-round using fenics_config.cfg")
+    parser.add_argument("--alpha", help="Override the configured alpha")
     args = parser.parse_args()
-    
-    seed = 0
-    np.random.seed(seed)
+    params = params_from_args(args)
+    # Older callers pass comma-separated values directly to fenics_model.py.
+    if args.mesh_list or (args.alpha and "," in args.alpha):
+        if __package__:
+            from .fenics_run_alpha_sweep import run_sweep
+        else:
+            from fenics_run_alpha_sweep import run_sweep
+        alphas = [float(a) for a in args.alpha.split(",")] if args.alpha else [params.alpha]
+        meshes = [int(n) for n in args.mesh_list.split(",")] if args.mesh_list else [params.mesh_size]
+        run_sweep(params, alphas, meshes, run_trial)
+    else:
+        run_trial(params, args.alpha)
 
-    V = Constant(args.vol_frac)  # volume bound on the control
-    src = args.source_strength  # source strength
-    
-    alpha_list = [float(a) for a in args.alpha.split(',')]
-    mesh_list = [int(n) for n in args.mesh_list.split(',')]
 
-    # Outer loop over alpha values
-    for alpha_val in alpha_list:
-        alpha = Constant(alpha_val)
-        
-        # Inner loop over mesh sizes
-        for n in mesh_list:
-            print(f"\n{'='*60}")
-            print(f"Running: alpha={alpha_val}, mesh_size={n}", flush=True)
-            print(f"{'='*60}\n")
-            
-            mesh = UnitSquareMesh(n, n)
-            A = FunctionSpace(mesh, "DG", 0)  # function space for control
-            P = VectorFunctionSpace(mesh, "CG", 1)  # function space for solution
-            dx = Measure("dx", domain=mesh)
-            #f = interpolate(Constant(src), P)  # the volume source term for the PDE
-            dS = Measure("dS", domain=mesh)
-            eps_tv = 1e-6
-            # Mark facets
-            boundaries = MeshFunction("size_t", mesh, mesh.topology().dim()-1)
-            boundaries.set_all(0)
-            Left().mark(boundaries, 1)
-            RightMid().mark(boundaries, 2)
-            ds = Measure("ds", domain=mesh, subdomain_data=boundaries)
-
-            # ------------------------------------------------------------------
-            # Dirichlet BC – classic left-edge clamp (both components)
-            # ------------------------------------------------------------------
-            bc = [DirichletBC(P, Constant((0.0, 0.0)), Left())]
-
-            # ------------------------------------------------------------------
-            # Load
-            #   Option A (recommended for continuum TO): distributed traction
-            #   on a short segment of the right edge.  Magnitude is scaled so that
-            #   the total force equals -f0.
-            # ------------------------------------------------------------------
-            f = 1.0                                    # total downward force
-            load_length = 2.0 / n                       # approximate length of marked segment
-            traction = Constant((0.0, -f / load_length))
-
-            t0 = time.perf_counter()
-            a = Function(A)
-            a_np = args.vol_frac*np.ones(2*n**2)
-            a.vector().set_local(a_np)
-            u = forward(a, f, bc)  # solve the forward problem once.
-            t_forward = (time.perf_counter() - t0)
-
-            lb = 0.0
-            ub = 1.0
-            # compliance (the quantity you usually minimise)
-            compliance = inner(traction, u) * ds(2)
-
-            # if you need a Form object
-            F_form = compliance
-            #F_form  = f*u*dx          
-            TV_form = alpha * (sqrt((1+2*eps_tv)*jump(a)**2 + eps_tv) - eps_tv) * dS
-
-            AL_form = F_form + TV_form
-            J = assemble(AL_form)            # assemble ONCE
-
-            m  = Control(a)
-            Jhat = ReducedFunctional(J, m)
-
-            t0 = time.perf_counter()
-            problem = MinimizationProblem(Jhat, bounds=(lb, ub), constraints=VolumeConstraint(V))
-
-            parameters={
-                "acceptable_tol":     1e-3,
-                "maximum_iterations": 30,
-                "print_level":        0,    
-                "file_print_level":   0    
-            }
-            solver = IPOPTSolver(problem, parameters=parameters)
-            a_opt = solver.solve()
-            tot_time = (time.perf_counter() - t0)
-            t_opt = (time.perf_counter() - t0)
-            
-            # Discretize a_opt
-            K = int(2 * n * n * args.vol_frac)
-            cont_a = a_opt.vector().get_local()
-            idx_sorted = np.argsort(cont_a)[::-1]
-            top_idx = idx_sorted[:K]
-            a_disc = np.zeros_like(cont_a, dtype=int)
-            a_disc[top_idx] = 1
-            
-            # Solve forward problem with discrete control
-            a_func = Function(A)
-            a_func.vector().set_local(a_disc)
-            u_disc = forward(a_func, f, bc)
-
-            # Compute a graph-based perimeter on the final discrete control.
-            graph = build_graph(n, 2 * n)
-            scale = build_scale(graph)
-            perimeter = compute_tv(np.asarray(a_disc, dtype=float), graph, scale)
-            
-            # Compute objectives for continuous and discrete
-            u_opt = forward(a_opt, f, bc)
-            
-            F_form_cont = inner(traction, u_opt) * ds(2)
-            TV_form_cont = alpha * sqrt(jump(a_opt)**2 + eps_tv) * dS
-
-            comp_cont = assemble(F_form_cont)
-            tv_cont = assemble(TV_form_cont) / alpha
-            obj_cont = comp_cont + assemble(TV_form_cont)
-            
-            F_form_disc = inner(traction, u_disc) * ds(2)
-            TV_form_disc = alpha * sqrt(jump(a_func)**2 + eps_tv) * dS
-            comp_disc = assemble(F_form_disc)
-            tv_disc = assemble(TV_form_disc) / alpha
-            obj_disc = comp_disc + assemble(TV_form_disc)
-            
-            # Print results
-            print(f"Mesh size: {n} x {n}", flush=True)
-            print(f"    Continuous: obj={np.float64(obj_cont):.6f}, comp={np.float64(comp_cont):.6f}, TV={np.float64(tv_cont):.6f}", flush=True)
-            print(f"    Discrete:   obj={np.float64(obj_disc):.6f}, comp={np.float64(comp_disc):.6f}, TV={np.float64(tv_disc):.6f}", flush=True)
-            print(f"    Runtime: {np.float64(tot_time):.2f}s", flush=True)
-            
-            # Save data to h5py
-            save_dir = f"fenics_model_tri_{eps_tv}/{alpha_val}"
-            os.makedirs(save_dir, exist_ok=True)
-            
-            h5_path = f"{save_dir}/{n}.h5"
-            # Save to h5py
-            with h5py.File(h5_path, "a") as h5f:
-                summary = h5f.require_group("summary")
-
-                # wipe previous content (safe for reruns)
-                for key in list(summary.keys()):
-                    del summary[key]
-                for key in list(summary.attrs.keys()):
-                    del summary.attrs[key]
-
-                # Metadata (force native scalars)
-                summary.attrs["dim"] = np.int64(n)
-                summary.attrs["alpha"] = np.float64(alpha)
-                summary.attrs["V_frac"] = np.float64(V)
-
-                # Runtime information
-                summary.attrs["runtime_total"] = np.float64(tot_time)
-                # summary.attrs["runtime_solver"] = np.float64(t_solver)
-                # summary.attrs["runtime_disc"] = np.float64(t_disc)
-
-                # helper
-                def save(name, data):
-                    if name in summary:
-                        del summary[name]
-                    summary.create_dataset(name, data=data)
-
-                # Continuous solution values
-                save("cont_objective", np.float64(obj_cont))
-                save("cont_TV", np.float64(tv_cont))
-                save("cont_compliance", np.float64(comp_cont))
-
-                # Discrete solution values
-                save("disc_objective", np.float64(obj_disc))
-                save("disc_TV", np.float64(tv_disc))
-                save("disc_compliance", np.float64(comp_disc))
-                save("perimeter", np.float64(perimeter))
-                save("tv_disc", np.float64(perimeter))
-
-                # Controls and solutions (ensure numeric arrays)
-                save("a_opt",  a_opt.vector().get_local())
-                save("a_disc", np.asarray(a_disc, dtype=np.float64))
-                save("u_opt",  u_opt.vector().get_local())
-                save("u_disc", u_disc.vector().get_local())
-
-            print(f"    Continuous: obj={np.float64(obj_cont):.6f}, comp={np.float64(comp_cont):.6f}, TV={np.float64(tv_cont):.6f}")
-            print(f"    Discrete:   obj={np.float64(obj_disc):.6f}, comp={np.float64(comp_disc):.6f}, TV={np.float64(tv_disc):.6f}")
-            print(f"    Runtime: total={np.float64(tot_time):.2f}s")
+if __name__ == "__main__":
+    main()

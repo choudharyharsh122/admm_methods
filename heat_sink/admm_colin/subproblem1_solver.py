@@ -564,7 +564,7 @@ class Subproblem1Solver:
                 break
 
         bisection_history = []
-        while (mu_high - mu_low) > 1e-6:
+        while (mu_high - mu_low) > 1e-4:
             mu_mid = 0.5 * (mu_low + mu_high)
             b_mid = trial_update(mu_mid)
             b_mid_mean = float(b_mid.mean())

@@ -12,9 +12,10 @@ left and right alpha subintervals.
 from __future__ import annotations
 
 import argparse
-import copy
-import subprocess
-import sys
+if __package__:
+    from . import fenics_model
+else:
+    import fenics_model
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -34,11 +35,11 @@ class SampleResult:
 class AdaptiveAlphaSampler:
     def __init__(self, args: argparse.Namespace):
         self.args = args
-        self.model_script = Path(__file__).resolve().with_name("fenics_model.py")
-        output_root = Path(args.output_root)
-        if not output_root.is_absolute():
-            output_root = self.model_script.parent / output_root
+        self.params = fenics_model.params_from_args(args)
+        self.args.mesh_size = self.params.mesh_size
+        output_root = Path(self.params.output_root.format(eps_tv=self.params.eps_tv))
         self.output_root = output_root.resolve()
+        self.params.output_root = str(self.output_root)
         self.cache: Dict[float, SampleResult] = {}
         self.samples: List[SampleResult] = []
         self.run_idx = 0
@@ -59,7 +60,7 @@ class AdaptiveAlphaSampler:
                 raise KeyError(
                     f"Expected datasets disc_TV/disc_compliance in {h5_path}"
                 )
-            perimeter = float(np.asarray(summary["perimeter"][()], dtype=float).reshape(-1)[-1])
+            perimeter = float(np.asarray(summary["disc_TV"][()], dtype=float).reshape(-1)[-1])
             compliance = float(np.asarray(summary["disc_compliance"][()], dtype=float).reshape(-1)[-1])
             return perimeter, compliance
 
@@ -78,23 +79,7 @@ class AdaptiveAlphaSampler:
                 flush=True,
             )
         else:
-            if h5_path.exists() and not self.args.reuse_existing:
-                h5_path.unlink()
-
-            print(f"\n=== Running alpha={alpha:.10g} (mesh={self.args.mesh_size}) ===", flush=True)
-            command = [
-                sys.executable,
-                str(self.model_script),
-                "--alpha",
-                str(alpha),
-                "--mesh-list",
-                str(self.args.mesh_size),
-                "--source_strength",
-                str(self.args.source_strength),
-                "--vol_frac",
-                str(self.args.vol_frac),
-            ]
-            subprocess.run(command, check=True, cwd=str(self.model_script.parent))
+            fenics_model.run_trial(self.params, alpha_val=alpha)
             self.run_idx += 1
 
             if not h5_path.exists():
@@ -167,8 +152,8 @@ class AdaptiveAlphaSampler:
         a_lo = float(self.args.alpha_start)
         a_hi = float(self.args.alpha_end)
 
-        if a_lo == a_hi:
-            raise ValueError("alpha_start and alpha_end must differ")
+        if a_lo >= a_hi:
+            raise ValueError("Require alpha_start < alpha_end")
         if self.args.num_samples <= 0:
             raise ValueError("num_samples must be positive")
 
@@ -199,10 +184,7 @@ class AdaptiveAlphaSampler:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(
-        description="Adaptive smooth relax-and-round alpha sweep using perimeter-guided allocation."
-    )
-
+    parser = fenics_model.build_parser("Adaptive cantilever alpha sweep")
     parser.add_argument("--alpha-start", type=float, required=True)
     parser.add_argument("--alpha-end", type=float, required=True)
     parser.add_argument("--alpha-init", type=float, default=None)
@@ -211,9 +193,6 @@ def main() -> None:
     parser.add_argument("--perimeter-start", type=float, required=True)
     parser.add_argument("--perimeter-end", type=float, required=True)
 
-    parser.add_argument("--mesh-size", type=int, default=64)
-    parser.add_argument("--source_strength", type=float, default=1.0)
-    parser.add_argument("--vol_frac", type=float, default=0.4)
     parser.add_argument("--min-alpha-gap", type=float, default=1e-8)
     parser.add_argument("--alpha-round-digits", type=int, default=12)
     parser.add_argument(
@@ -222,15 +201,10 @@ def main() -> None:
         default=True,
         help="Reuse an existing HDF5 result for an alpha if present (default: true).",
     )
-    parser.add_argument(
-        "--output-root",
-        type=str,
-        default="fenics_model_tri_1e-06",
-        help="Root directory for the generated HDF5 files.",
-    )
-
     args = parser.parse_args()
 
+    if args.mesh_list is not None:
+        parser.error("Use --mesh-size for a single adaptive sweep")
     if args.perimeter_end <= args.perimeter_start:
         raise ValueError("Require --perimeter-end > --perimeter-start")
     if args.alpha_start <= 0 or args.alpha_end <= 0:

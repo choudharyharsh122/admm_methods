@@ -85,6 +85,7 @@ class AdaptiveAlphaSampler:
             command = [
                 sys.executable,
                 str(self.model_script),
+                "--output-root", str(self.output_root),
                 "--alpha",
                 str(alpha),
                 "--mesh-list",

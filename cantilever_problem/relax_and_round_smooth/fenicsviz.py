@@ -240,12 +240,7 @@ def fenicsModel(
 
         grp = h5f[seed_key]
 
-        metadata = {
-            "dim": grp.attrs.get("dim"),
-            "alpha": grp.attrs.get("alpha"),
-            "V_frac": grp.attrs.get("V_frac"),
-            "runtime_total": grp.attrs.get("runtime_total"),
-        }
+        metadata = dict(grp.attrs)
 
         objectives = {
             "cont_objective": float(grp["cont_objective"][()]),
